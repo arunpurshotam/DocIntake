@@ -78,6 +78,41 @@ public class DocumentTests
     }
 
     [Fact]
+    public void NewDocument_IsNotClassifiedYet()
+    {
+        Assert.Null(new Document("invoice-001.pdf").Type);
+    }
+
+    [Theory]
+    [InlineData(DocumentType.W2)]
+    [InlineData(DocumentType.Form1099)]
+    public void MarkClassified_KnownType_RecordsType_AndKeepsStatus(DocumentType type)
+    {
+        var document = new Document("form.pdf");
+        document.MarkProcessing();
+
+        document.MarkClassified(type);
+
+        Assert.Equal(type, document.Type);
+        Assert.Equal(DocumentStatus.Processing, document.Status);
+        Assert.Empty(document.ReviewReasons);
+    }
+
+    [Fact]
+    public void MarkClassified_Unknown_NeedsReview_WithReason()
+    {
+        var document = new Document("scan.pdf");
+        document.MarkProcessing();
+
+        document.MarkClassified(DocumentType.Unknown);
+
+        Assert.Equal(DocumentType.Unknown, document.Type);
+        Assert.Equal(DocumentStatus.NeedsReview, document.Status);
+        Assert.Contains("type could not be determined", Assert.Single(document.ReviewReasons));
+        Assert.Null(document.Confidence);
+    }
+
+    [Fact]
     public void MarkFailed_SetsStatusToFailed()
     {
         var document = new Document("invoice-001.pdf");

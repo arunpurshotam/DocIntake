@@ -6,10 +6,12 @@ namespace DocIntake.Core.Services;
 
 /// <summary>
 /// Runs one document through the pipeline:
-/// mark Processing -> extract (with retries) -> validate -> decide -> save.
-/// If extraction finally fails, the document is marked Failed and a dead letter is recorded.
+/// mark Processing -> classify -> extract (with retries) -> validate -> decide -> save.
+/// Unknown types stop after classification and go to NeedsReview.
+/// If classification or extraction finally fails, the document is marked Failed and a dead letter is recorded.
 /// </summary>
 public class DocumentProcessor(
+    IDocumentClassifier classifier,
     IExtractor extractor,
     Validator validator,
     IDocumentStore store,
@@ -28,12 +30,24 @@ public class DocumentProcessor(
         ExtractionResult result;
         try
         {
+            DocumentType type;
+            await using (var content = await OpenContentAsync(document, cancellationToken))
+            {
+                type = await classifier.ClassifyAsync(document, content);
+            }
+
+            document.MarkClassified(type);
+            if (type == DocumentType.Unknown)
+            {
+                await store.SaveAsync(document, cancellationToken); // NeedsReview, with the reason
+                return;
+            }
+
             result = await retryPolicy.ExecuteAsync(async token =>
             {
                 attempts++;
                 // A fresh stream per attempt, so a retry never sees a half-read stream.
-                await using var content = await contentStore.OpenReadAsync(document.Id, token)
-                    ?? throw new InvalidOperationException($"No stored content for document {document.Id}.");
+                await using var content = await OpenContentAsync(document, token);
                 return await extractor.ExtractAsync(document, content);
             }, cancellationToken);
         }
@@ -43,7 +57,7 @@ public class DocumentProcessor(
         }
         catch (Exception ex)
         {
-            // Retries exhausted, or a permanent error: give up on this document.
+            // Classification error, retries exhausted, or a permanent extraction error: give up.
             document.MarkFailed();
             await store.SaveAsync(document, cancellationToken);
             await deadLetters.AddAsync(
@@ -52,8 +66,12 @@ public class DocumentProcessor(
             return;
         }
 
-        var issues = validator.Validate(result);
+        var issues = validator.Validate(document.Type!.Value, result);
         document.MarkExtracted(result.Confidence, issues);
         await store.SaveAsync(document, cancellationToken);
     }
+
+    private async Task<Stream> OpenContentAsync(Document document, CancellationToken cancellationToken) =>
+        await contentStore.OpenReadAsync(document.Id, cancellationToken)
+        ?? throw new InvalidOperationException($"No stored content for document {document.Id}.");
 }

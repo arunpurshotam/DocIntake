@@ -3,34 +3,47 @@ using DocIntake.Core.Domain;
 
 namespace DocIntake.Core.Validation;
 
-/// <summary>Fails when tax withheld is more than the wages it was withheld from.</summary>
+/// <summary>
+/// Fails when tax withheld is more than the income it was withheld from:
+/// Wages on a W-2, Income on a 1099.
+/// </summary>
 public class WithholdingRule : IValidationRule
 {
-    public IReadOnlyList<string> Validate(ExtractionResult result)
+    private static readonly Dictionary<DocumentType, string> IncomeField = new()
+    {
+        [DocumentType.W2] = "Wages",
+        [DocumentType.Form1099] = "Income",
+    };
+
+    public IReadOnlyList<string> Validate(DocumentType type, ExtractionResult result)
     {
         var issues = new List<string>();
+        if (!IncomeField.TryGetValue(type, out var incomeField))
+        {
+            return issues;
+        }
 
         // Missing values are RequiredFieldsRule's job (Withholding itself is optional).
-        if (!TryGetValue(result, "Wages", out var wagesText) || !TryGetValue(result, "Withholding", out var withholdingText))
+        if (!TryGetValue(result, incomeField, out var incomeText) || !TryGetValue(result, "Withholding", out var withholdingText))
         {
             return issues;
         }
 
         // A value that isn't a number can't be compared, so flag it rather than silently pass.
-        var wagesOk = TryParseAmount(wagesText, out var wages);
+        var incomeOk = TryParseAmount(incomeText, out var income);
         var withholdingOk = TryParseAmount(withholdingText, out var withholding);
-        if (!wagesOk)
+        if (!incomeOk)
         {
-            issues.Add($"Wages '{wagesText}' is not a valid amount.");
+            issues.Add($"{incomeField} '{incomeText}' is not a valid amount.");
         }
         if (!withholdingOk)
         {
             issues.Add($"Withholding '{withholdingText}' is not a valid amount.");
         }
 
-        if (wagesOk && withholdingOk && withholding > wages)
+        if (incomeOk && withholdingOk && withholding > income)
         {
-            issues.Add($"Withholding ({withholdingText}) is greater than Wages ({wagesText}).");
+            issues.Add($"Withholding ({withholdingText}) is greater than {incomeField} ({incomeText}).");
         }
 
         return issues;

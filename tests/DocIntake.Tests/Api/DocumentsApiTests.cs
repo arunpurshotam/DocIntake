@@ -130,6 +130,26 @@ public class DocumentsApiTests
         Assert.Single((await Json(await client.GetAsync("/dead-letters"))).EnumerateArray());
     }
 
+    // --- Classification ---
+
+    [Fact]
+    public async Task UnrecognizedDocument_GoesToReviewQueue_WithReason_AndShowsItsType()
+    {
+        using var factory = new DocIntakeApiFactory();
+        var client = factory.CreateClient();
+        var upload = await client.PostAsync("/documents", Upload("scan-001.txt", "synthetic"));
+
+        await factory.CreateWorker().ProcessNextAsync(CancellationToken.None);
+
+        var document = await Json(await client.GetAsync(upload.Headers.Location));
+        Assert.Equal("NeedsReview", Status(document));
+        Assert.Equal("Unknown", document.GetProperty("type").GetString());
+
+        var queued = Assert.Single((await Json(await client.GetAsync("/review-queue"))).EnumerateArray());
+        Assert.Equal(Id(document), Id(queued));
+        Assert.Contains("type could not be determined", queued.GetProperty("reviewReasons")[0].GetString());
+    }
+
     // --- Validation of the upload request (unchanged from Milestone 2) ---
 
     [Fact]

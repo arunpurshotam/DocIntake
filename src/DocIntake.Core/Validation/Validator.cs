@@ -7,10 +7,10 @@ public class Validator(IEnumerable<IValidationRule> rules)
 {
     private readonly IReadOnlyList<IValidationRule> _rules = rules.ToList();
 
-    public IReadOnlyList<string> Validate(ExtractionResult result)
+    public IReadOnlyList<string> Validate(DocumentType type, ExtractionResult result)
     {
         ArgumentNullException.ThrowIfNull(result);
 
-        return _rules.SelectMany(rule => rule.Validate(result)).ToList();
+        return _rules.SelectMany(rule => rule.Validate(type, result)).ToList();
     }
 }

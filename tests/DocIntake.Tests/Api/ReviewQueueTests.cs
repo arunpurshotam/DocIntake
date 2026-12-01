@@ -3,6 +3,7 @@ using DocIntake.Api.Controllers;
 using DocIntake.Core.Domain;
 using DocIntake.Core.Services;
 using DocIntake.Core.Validation;
+using DocIntake.Infrastructure.Classification;
 using DocIntake.Infrastructure.Extraction;
 using DocIntake.Infrastructure.Queue;
 using DocIntake.Infrastructure.Resilience;
@@ -21,6 +22,7 @@ public class ReviewQueueTests
     private async Task ProcessAsync(string fileName)
     {
         var processor = new DocumentProcessor(
+            new FileNameClassifier(),
             new FakeExtractor(),
             new Validator([new RequiredFieldsRule(), new WithholdingRule()]),
             _store,
@@ -53,6 +55,20 @@ public class ReviewQueueTests
         Assert.Equal("w2-blurry.pdf", item.FileName);
         Assert.Equal(DocumentStatus.NeedsReview, item.Status);
         Assert.NotEmpty(item.ReviewReasons);
+    }
+
+    [Fact]
+    public async Task ReviewQueue_IncludesUnknownTypes_WithTheReason()
+    {
+        await ProcessAsync("w2-good.pdf");
+        await ProcessAsync("scan-001.pdf");
+
+        var queue = await new ReviewQueueController(_store).Get(CancellationToken.None);
+
+        var item = Assert.Single(queue);
+        Assert.Equal("scan-001.pdf", item.FileName);
+        Assert.Equal(DocumentType.Unknown, item.Type);
+        Assert.Contains("type could not be determined", Assert.Single(item.ReviewReasons));
     }
 
     [Fact]

@@ -5,7 +5,10 @@ using DocIntake.Core.Domain;
 namespace DocIntake.Infrastructure.Extraction;
 
 /// <summary>
-/// Stand-in extractor that returns fixed, synthetic wage-statement fields.
+/// Stand-in extractor that returns fixed, synthetic fields for the document's classified type:
+///   W2       -> EmployeeName, EmployerId, Wages, Withholding
+///   Form1099 -> PayerName, PayerTin, RecipientName, Income, Withholding
+/// (A document that hasn't been classified is treated as a W-2.)
 /// The file name picks the scenario, so each pipeline path can be tried by hand:
 ///   contains "broken" -> permanent error (no retries; Failed + dead letter)
 ///   contains "flaky"  -> transient error on the first 2 attempts for that document, then succeeds
@@ -46,17 +49,33 @@ public class FakeExtractor : IExtractor
             : NameContains(doc, "good") ? GoodConfidence
             : DefaultConfidence;
 
-        // Synthetic sample values only; no real personal data.
-        var fields = new Dictionary<string, string>
+        var fields = doc.Type switch
         {
-            ["EmployeeName"] = "Jane Sample",
-            ["EmployerId"] = "00-0000000",
-            ["Wages"] = "52000.00",
-            ["Withholding"] = "7800.00",
+            DocumentType.Form1099 => Form1099Fields(),
+            null or DocumentType.W2 => W2Fields(),
+            _ => throw new InvalidOperationException($"FakeExtractor can't extract a document of type {doc.Type}."),
         };
 
         return Task.FromResult(new ExtractionResult(fields, confidence));
     }
+
+    // Synthetic sample values only; no real personal data.
+    private static Dictionary<string, string> W2Fields() => new()
+    {
+        ["EmployeeName"] = "Jane Sample",
+        ["EmployerId"] = "00-0000000",
+        ["Wages"] = "52000.00",
+        ["Withholding"] = "7800.00",
+    };
+
+    private static Dictionary<string, string> Form1099Fields() => new()
+    {
+        ["PayerName"] = "Sample Payer LLC",
+        ["PayerTin"] = "00-0000000",
+        ["RecipientName"] = "Jane Sample",
+        ["Income"] = "12000.00",
+        ["Withholding"] = "1800.00",
+    };
 
     private static bool NameContains(Document doc, string keyword) =>
         doc.FileName.Contains(keyword, StringComparison.OrdinalIgnoreCase);

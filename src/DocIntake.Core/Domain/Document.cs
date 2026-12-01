@@ -25,6 +25,9 @@ public class Document
 
     public DocumentStatus Status { get; private set; }
 
+    /// <summary>The form type found by classification; null until the document has been classified.</summary>
+    public DocumentType? Type { get; private set; }
+
     /// <summary>Extraction confidence from 0.0 to 1.0; null until extraction has run.</summary>
     public double? Confidence { get; private set; }
 
@@ -40,6 +43,22 @@ public class Document
     {
         _reviewReasons.Clear();
         Status = DocumentStatus.Processing;
+    }
+
+    /// <summary>
+    /// Records the classified form type. An <see cref="DocumentType.Unknown"/> document can't be
+    /// extracted, so it goes straight to NeedsReview with a reason; any other type keeps its status.
+    /// </summary>
+    public void MarkClassified(DocumentType type)
+    {
+        Type = type;
+
+        if (type == DocumentType.Unknown)
+        {
+            _reviewReasons.Clear();
+            _reviewReasons.Add("Document type could not be determined (expected a W-2 or 1099).");
+            Status = DocumentStatus.NeedsReview;
+        }
     }
 
     /// <summary>Records a successful extraction that had no validation issues.</summary>

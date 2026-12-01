@@ -3,6 +3,7 @@ using DocIntake.Api.BackgroundServices;
 using DocIntake.Core.Abstractions;
 using DocIntake.Core.Services;
 using DocIntake.Core.Validation;
+using DocIntake.Infrastructure.Classification;
 using DocIntake.Infrastructure.Extraction;
 using DocIntake.Infrastructure.Queue;
 using DocIntake.Infrastructure.Resilience;
@@ -20,7 +21,21 @@ builder.Services.AddSingleton<IDeadLetterStore, InMemoryDeadLetterStore>();
 builder.Services.AddSingleton<IJobQueue, ChannelJobQueue>();
 
 // Pipeline services. All are thread-safe, so singletons are safe.
-builder.Services.AddSingleton<IExtractor, FakeExtractor>();
+builder.Services.AddSingleton<IDocumentClassifier, FileNameClassifier>();
+// "Extraction:Provider" picks the extractor: Fake (default; no Azure needed) or DocumentIntelligence.
+// Resolved at startup by the worker, so missing Azure settings stop the app with a clear message.
+builder.Services.AddSingleton<IExtractor>(sp =>
+{
+    var options = sp.GetRequiredService<IConfiguration>()
+        .GetSection(ExtractionOptions.SectionName).Get<ExtractionOptions>() ?? new ExtractionOptions();
+
+    return options.Provider switch
+    {
+        ExtractorProvider.Fake => new FakeExtractor(),
+        ExtractorProvider.DocumentIntelligence => new DocumentIntelligenceExtractor(options.DocumentIntelligence),
+        _ => throw new InvalidOperationException($"Unknown Extraction:Provider '{options.Provider}'."),
+    };
+});
 builder.Services.AddSingleton<IValidationRule, RequiredFieldsRule>();
 builder.Services.AddSingleton<IValidationRule, WithholdingRule>();
 builder.Services.AddSingleton<Validator>();
