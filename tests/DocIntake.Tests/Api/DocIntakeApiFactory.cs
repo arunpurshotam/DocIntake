@@ -1,4 +1,5 @@
 using DocIntake.Api.BackgroundServices;
+using DocIntake.Api.Configuration;
 using DocIntake.Core.Abstractions;
 using DocIntake.Core.Services;
 using Microsoft.AspNetCore.Hosting;
@@ -23,6 +24,10 @@ public sealed class DocIntakeApiFactory(
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
         builder.UseSetting("Processing:Retry:BaseDelay", "00:00:00");
+
+        // Never load Azure Key Vault in tests: they must run offline and in CI without Azure.
+        // (On a signed-in dev machine they would otherwise quietly reach the real vault.)
+        builder.UseSetting(KeyVaultConfiguration.VaultUriKey, "");
 
         builder.ConfigureTestServices(services =>
         {

@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using DocIntake.Api.BackgroundServices;
+using DocIntake.Api.Configuration;
 using DocIntake.Core.Abstractions;
 using DocIntake.Core.Services;
 using DocIntake.Core.Validation;
@@ -11,6 +12,9 @@ using DocIntake.Infrastructure.Storage;
 using Scalar.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Secrets (e.g. the Document Intelligence key) come from Azure Key Vault when that provider is used.
+builder.Configuration.AddKeyVaultIfNeeded(builder.Environment);
 
 // Add services to the container.
 
