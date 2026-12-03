@@ -60,7 +60,7 @@ dotnet test
 | `Processing` | The worker is extracting it |
 | `Approved` | Confidence is at least 0.90 and validation found no issues |
 | `NeedsReview` | Document type unknown, confidence is below 0.90, or validation found issues; the reasons are attached |
-| `Failed` | Extraction failed after all retries; a dead letter was recorded |
+| `Failed` | Classification or extraction failed after all retries; a dead letter was recorded |
 | `Extracted` | Defined in the enum but not currently set by the pipeline |
 
 ```mermaid

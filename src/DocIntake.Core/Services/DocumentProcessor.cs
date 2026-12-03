@@ -6,8 +6,8 @@ namespace DocIntake.Core.Services;
 
 /// <summary>
 /// Runs one document through the pipeline:
-/// mark Processing -> classify -> extract (with retries) -> validate -> decide -> save.
-/// Unknown types stop after classification and go to NeedsReview.
+/// mark Processing -> classify (with retries) -> extract (with retries) -> validate -> decide -> save.
+/// Unknown types and low-confidence classifications stop after classification and go to NeedsReview.
 /// If classification or extraction finally fails, the document is marked Failed and a dead letter is recorded.
 /// </summary>
 public class DocumentProcessor(
@@ -26,23 +26,26 @@ public class DocumentProcessor(
         document.MarkProcessing();
         await store.SaveAsync(document, cancellationToken);
 
-        var attempts = 0;
+        var attempts = 0; // attempts of the stage that is running, reported if it finally fails
         ExtractionResult result;
         try
         {
-            DocumentType type;
-            await using (var content = await OpenContentAsync(document, cancellationToken))
+            var classification = await retryPolicy.ExecuteAsync(async token =>
             {
-                type = await classifier.ClassifyAsync(document, content);
-            }
+                attempts++;
+                await using var content = await OpenContentAsync(document, token);
+                return await classifier.ClassifyAsync(document, content);
+            }, cancellationToken);
 
-            document.MarkClassified(type);
-            if (type == DocumentType.Unknown)
+            document.MarkClassified(classification);
+            if (document.Status == DocumentStatus.NeedsReview)
             {
-                await store.SaveAsync(document, cancellationToken); // NeedsReview, with the reason
+                // Unknown type or low classification confidence: a human decides, no extraction.
+                await store.SaveAsync(document, cancellationToken);
                 return;
             }
 
+            attempts = 0;
             result = await retryPolicy.ExecuteAsync(async token =>
             {
                 attempts++;

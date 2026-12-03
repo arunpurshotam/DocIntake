@@ -53,7 +53,7 @@ public class QueueAndResilienceTests
         var policy = new PollyExtractionRetryPolicy(new() { MaxRetryAttempts = 0, BaseDelay = TimeSpan.Zero });
         var attempts = 0;
 
-        await Assert.ThrowsAsync<TransientExtractionException>(() => policy.ExecuteAsync(_ =>
+        await Assert.ThrowsAsync<TransientExtractionException>(() => policy.ExecuteAsync<ExtractionResult>(_ =>
         {
             attempts++;
             throw new TransientExtractionException("down");

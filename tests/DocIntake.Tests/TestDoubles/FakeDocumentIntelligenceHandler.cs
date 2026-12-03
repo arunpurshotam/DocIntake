@@ -13,7 +13,7 @@ public sealed class FakeDocumentIntelligenceHandler : HttpMessageHandler
 {
     public const string Endpoint = "https://fake-di.cognitiveservices.azure.com/";
     private const string OperationUrl =
-        Endpoint + "documentintelligence/documentModels/prebuilt-tax.us.w2/analyzeResults/op-1?api-version=2024-11-30";
+        Endpoint + "documentintelligence/documentModels/prebuilt-tax.us/analyzeResults/op-1?api-version=2024-11-30";
 
     private readonly Queue<Func<HttpResponseMessage>> _responses = new();
     public List<(HttpMethod Method, Uri Uri, string? ApiKey)> Requests { get; } = [];
@@ -37,7 +37,7 @@ public sealed class FakeDocumentIntelligenceHandler : HttpMessageHandler
             ["analyzeResult"] = new JsonObject
             {
                 ["apiVersion"] = "2024-11-30",
-                ["modelId"] = "prebuilt-tax.us.w2",
+                ["modelId"] = "prebuilt-tax.us",
                 ["content"] = "",
                 ["pages"] = new JsonArray(),
                 ["documents"] = documents,
@@ -46,12 +46,20 @@ public sealed class FakeDocumentIntelligenceHandler : HttpMessageHandler
         return this;
     }
 
-    /// <summary>Queues an error response to the analyze request.</summary>
-    public FakeDocumentIntelligenceHandler FailsWith(HttpStatusCode status, string code = "Error") =>
-        Enqueue(() => Json(status, new JsonObject
+    /// <summary>Queues an error response to the analyze request, optionally with a Retry-After header.</summary>
+    public FakeDocumentIntelligenceHandler FailsWith(HttpStatusCode status, string code = "Error", string? retryAfter = null) =>
+        Enqueue(() =>
         {
-            ["error"] = new JsonObject { ["code"] = code, ["message"] = $"Simulated {(int)status}." },
-        }));
+            var response = Json(status, new JsonObject
+            {
+                ["error"] = new JsonObject { ["code"] = code, ["message"] = $"Simulated {(int)status}." },
+            });
+            if (retryAfter is not null)
+            {
+                response.Headers.Add("Retry-After", retryAfter);
+            }
+            return response;
+        });
 
     /// <summary>Queues a connection failure (no HTTP response at all).</summary>
     public FakeDocumentIntelligenceHandler FailsToConnect() =>
@@ -101,14 +109,23 @@ public sealed class FakeDocumentIntelligenceHandler : HttpMessageHandler
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
-    // --- Builders for the W-2 result JSON (REST names: valueObject -> SDK ValueDictionary, valueNumber -> ValueDouble) ---
+    // --- Builders for result JSON (REST names: valueObject -> SDK ValueDictionary, valueArray -> ValueList,
+    //     valueNumber -> ValueDouble). docType values are the ones the real unified tax model returns,
+    //     e.g. "tax.us.w2", "tax.us.1099INT.2022", "tax.us.1098". ---
 
-    public static JsonObject W2Document(double confidence, JsonObject fields) => new()
+    public static JsonObject TaxDocument(string docType, double confidence, JsonObject? fields = null) => new()
     {
-        ["docType"] = "tax.us.w2",
+        ["docType"] = docType,
         ["confidence"] = confidence,
         ["spans"] = new JsonArray(),
-        ["fields"] = fields,
+        ["fields"] = fields ?? new JsonObject(),
+    };
+
+    public static JsonObject W2Document(double confidence, JsonObject fields) => TaxDocument("tax.us.w2", confidence, fields);
+
+    public static JsonObject List(params JsonObject[] items) => new()
+    {
+        ["type"] = "array", ["valueArray"] = new JsonArray(items.Select(i => (JsonNode)i).ToArray()),
     };
 
     public static JsonObject Text(string value, double confidence) => new()

@@ -6,7 +6,10 @@ public enum ExtractorProvider
     /// <summary>Synthetic results chosen by file name. No Azure needed; the default.</summary>
     Fake,
 
-    /// <summary>Azure AI Document Intelligence, prebuilt US W-2 model.</summary>
+    /// <summary>
+    /// Azure AI Document Intelligence: content-based classification and extraction with the
+    /// unified US tax model (W-2 and 1099).
+    /// </summary>
     DocumentIntelligence,
 }
 
@@ -39,8 +42,11 @@ public class ExtractionOptions
 /// </summary>
 public class DocumentIntelligenceOptions
 {
-    /// <summary>The prebuilt US W-2 model.</summary>
-    public const string W2ModelId = "prebuilt-tax.us.w2";
+    /// <summary>
+    /// The unified US tax model: detects which tax form(s) a file contains (W-2, 1099 variants,
+    /// 1098, ...) and extracts their fields, so one model serves classification and extraction.
+    /// </summary>
+    public const string UnifiedTaxModelId = "prebuilt-tax.us";
 
     /// <summary>Resource endpoint, e.g. https://my-resource.cognitiveservices.azure.com/</summary>
     public string? Endpoint { get; set; }
@@ -48,7 +54,7 @@ public class DocumentIntelligenceOptions
     /// <summary>Resource key. A secret: never log it or commit it.</summary>
     public string? ApiKey { get; set; }
 
-    public string ModelId { get; set; } = W2ModelId;
+    public string ModelId { get; set; } = UnifiedTaxModelId;
 
     /// <summary>
     /// Returns a description of each problem, naming the configuration key to fix.

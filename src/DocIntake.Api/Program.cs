@@ -5,6 +5,7 @@ using DocIntake.Core.Abstractions;
 using DocIntake.Core.Services;
 using DocIntake.Core.Validation;
 using DocIntake.Infrastructure.Classification;
+using DocIntake.Infrastructure.DocumentIntelligence;
 using DocIntake.Infrastructure.Extraction;
 using DocIntake.Infrastructure.Queue;
 using DocIntake.Infrastructure.Resilience;
@@ -25,20 +26,27 @@ builder.Services.AddSingleton<IDeadLetterStore, InMemoryDeadLetterStore>();
 builder.Services.AddSingleton<IJobQueue, ChannelJobQueue>();
 
 // Pipeline services. All are thread-safe, so singletons are safe.
-builder.Services.AddSingleton<IDocumentClassifier, FileNameClassifier>();
-// "Extraction:Provider" picks the extractor: Fake (default; no Azure needed) or DocumentIntelligence.
-// Resolved at startup by the worker, so missing Azure settings stop the app with a clear message.
-builder.Services.AddSingleton<IExtractor>(sp =>
+//
+// "Extraction:Provider" picks the classifier and extractor together:
+//   Fake (default; no Azure)  -> FileNameClassifier + FakeExtractor
+//   DocumentIntelligence      -> ContentClassifier + DocumentIntelligenceExtractor (one shared analyzer/client)
+// Read when first resolved (so test overrides apply). The worker resolves them at startup,
+// so missing Azure settings stop the app with a clear message.
+builder.Services.AddSingleton(sp => sp.GetRequiredService<IConfiguration>()
+    .GetSection(ExtractionOptions.SectionName).Get<ExtractionOptions>() ?? new ExtractionOptions());
+builder.Services.AddSingleton(sp => new DocumentIntelligenceAnalyzer(
+    sp.GetRequiredService<ExtractionOptions>().DocumentIntelligence));
+builder.Services.AddSingleton<IDocumentClassifier>(sp => sp.GetRequiredService<ExtractionOptions>().Provider switch
 {
-    var options = sp.GetRequiredService<IConfiguration>()
-        .GetSection(ExtractionOptions.SectionName).Get<ExtractionOptions>() ?? new ExtractionOptions();
-
-    return options.Provider switch
-    {
-        ExtractorProvider.Fake => new FakeExtractor(),
-        ExtractorProvider.DocumentIntelligence => new DocumentIntelligenceExtractor(options.DocumentIntelligence),
-        _ => throw new InvalidOperationException($"Unknown Extraction:Provider '{options.Provider}'."),
-    };
+    ExtractorProvider.Fake => new FileNameClassifier(),
+    ExtractorProvider.DocumentIntelligence => new ContentClassifier(sp.GetRequiredService<DocumentIntelligenceAnalyzer>()),
+    var unknown => throw new InvalidOperationException($"Unknown Extraction:Provider '{unknown}'."),
+});
+builder.Services.AddSingleton<IExtractor>(sp => sp.GetRequiredService<ExtractionOptions>().Provider switch
+{
+    ExtractorProvider.Fake => new FakeExtractor(),
+    ExtractorProvider.DocumentIntelligence => new DocumentIntelligenceExtractor(sp.GetRequiredService<DocumentIntelligenceAnalyzer>()),
+    var unknown => throw new InvalidOperationException($"Unknown Extraction:Provider '{unknown}'."),
 });
 builder.Services.AddSingleton<IValidationRule, RequiredFieldsRule>();
 builder.Services.AddSingleton<IValidationRule, WithholdingRule>();

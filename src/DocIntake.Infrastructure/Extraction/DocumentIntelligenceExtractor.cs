@@ -1,51 +1,43 @@
 using System.Globalization;
-using Azure;
 using Azure.AI.DocumentIntelligence;
 using DocIntake.Core.Abstractions;
 using DocIntake.Core.Domain;
+using DocIntake.Infrastructure.DocumentIntelligence;
 
 namespace DocIntake.Infrastructure.Extraction;
 
 /// <summary>
-/// Extracts W-2 fields with Azure AI Document Intelligence (prebuilt-tax.us.w2 by default).
+/// Extracts fields with Azure AI Document Intelligence's unified US tax model (prebuilt-tax.us),
+/// for W-2s and 1099s. Uses the analyzed document that matches the document's classified type
+/// (the most confident one if there are several, e.g. multiple W-2 copies).
 ///
-/// Field mapping:
-///   Employee.Name                 -> EmployeeName
-///   Employer.IdNumber             -> EmployerId
-///   WagesTipsAndOtherCompensation -> Wages        (box 1, formatted as 0.00)
-///   FederalIncomeTaxWithheld      -> Withholding  (box 2, formatted as 0.00)
-/// Fields the service doesn't return are left out, so the validation rules flag them.
+/// W-2:
+///   Employee.Name -> EmployeeName, Employer.IdNumber -> EmployerId,
+///   WagesTipsAndOtherCompensation (box 1) -> Wages, FederalIncomeTaxWithheld (box 2) -> Withholding
+/// 1099 (all variants share Payer/Recipient; boxes are top-level or under Transactions[0]):
+///   Payer.Name -> PayerName, Payer.TIN -> PayerTin, Recipient.Name -> RecipientName,
+///   income box -> Income (NEC: Box1 nonemployee compensation, INT: Box1 interest, DIV: Box1a dividends;
+///   other variants have no single income box, so Income is left out and validation sends it to review),
+///   Box4 (federal income tax withheld) -> Withholding
+/// Amounts are formatted as 0.00. Fields the service doesn't return are left out.
 ///
-/// Confidence is the LOWEST of the document's confidence and the confidences of the mapped
-/// fields, so one uncertain wage figure is enough to send the document to review.
-///
-/// Errors: 408, 429, 5xx and network failures/timeouts become <see cref="TransientExtractionException"/>
-/// (retried by our policy). Any other service error is permanent. The SDK's own retries are
-/// turned off, so our retry policy is the only one: no retries stacked on top of retries.
+/// Confidence is the LOWEST of the document's confidence and the mapped fields' confidences,
+/// so one uncertain amount is enough to send the document to review.
+/// Errors are mapped by <see cref="DocumentIntelligenceAnalyzer"/> (transient vs permanent).
 /// </summary>
-public class DocumentIntelligenceExtractor : IExtractor
+public class DocumentIntelligenceExtractor(DocumentIntelligenceAnalyzer analyzer) : IExtractor
 {
-    private readonly DocumentIntelligenceClient _client;
-    private readonly string _modelId;
-
-    /// <param name="options">Endpoint, key and model id. Validated here, so bad config fails at startup.</param>
-    /// <param name="clientOptions">Optional SDK options; tests use this to plug in a fake HTTP transport.</param>
-    public DocumentIntelligenceExtractor(DocumentIntelligenceOptions options, DocumentIntelligenceClientOptions? clientOptions = null)
+    private static readonly Dictionary<string, string> IncomeBoxBy1099Variant = new(StringComparer.OrdinalIgnoreCase)
     {
-        ArgumentNullException.ThrowIfNull(options);
+        ["NEC"] = "Box1",
+        ["INT"] = "Box1",
+        ["DIV"] = "Box1a",
+    };
 
-        var problems = options.Validate();
-        if (problems.Count > 0)
-        {
-            throw new InvalidOperationException(
-                "Document Intelligence extraction is misconfigured: " + string.Join(" ", problems));
-        }
-
-        clientOptions ??= new DocumentIntelligenceClientOptions();
-        clientOptions.Retry.MaxRetries = 0; // retries belong to IExtractionRetryPolicy
-
-        _client = new DocumentIntelligenceClient(new Uri(options.Endpoint!), new AzureKeyCredential(options.ApiKey!), clientOptions);
-        _modelId = options.ModelId;
+    /// <summary>Convenience constructor: builds its own analyzer from options (validated here).</summary>
+    public DocumentIntelligenceExtractor(DocumentIntelligenceOptions options, DocumentIntelligenceClientOptions? clientOptions = null)
+        : this(new DocumentIntelligenceAnalyzer(options, clientOptions))
+    {
     }
 
     public async Task<ExtractionResult> ExtractAsync(Document doc, Stream content)
@@ -53,79 +45,77 @@ public class DocumentIntelligenceExtractor : IExtractor
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(content);
 
-        // Only the W-2 model is wired up; sending another form to it would return nonsense.
-        if (doc.Type is { } type && type != DocumentType.W2)
+        if (doc.Type == DocumentType.Unknown)
         {
-            throw new NotSupportedException($"The Document Intelligence extractor only handles W-2s, not {type}.");
+            throw new NotSupportedException("Can't extract a document whose type is Unknown.");
         }
 
-        var bytes = await BinaryData.FromStreamAsync(content);
+        var result = await analyzer.AnalyzeAsync(content);
 
-        AnalyzeResult result;
-        try
-        {
-            var operation = await _client.AnalyzeDocumentAsync(WaitUntil.Completed, _modelId, bytes);
-            result = operation.Value;
-        }
-        catch (RequestFailedException ex) when (IsTransient(ex.Status))
-        {
-            throw new TransientExtractionException(
-                $"Document Intelligence is temporarily unavailable ({Describe(ex)}).", ex);
-        }
-        catch (RequestFailedException ex)
-        {
-            // e.g. 400 unsupported/corrupt file, 401 bad key, 404 unknown model: retrying won't help.
-            throw new InvalidOperationException($"Document Intelligence rejected the document ({Describe(ex)}).", ex);
-        }
-        catch (OperationCanceledException ex)
-        {
-            // No caller token reaches the SDK, so a cancellation here is the SDK's network timeout.
-            throw new TransientExtractionException("Document Intelligence request timed out.", ex);
-        }
+        // Unclassified documents (e.g. used directly) take the type of the first form found.
+        var wanted = doc.Type ?? DocumentIntelligenceAnalyzer.MapDocType(result.Documents.FirstOrDefault()?.DocumentType);
+        var match = result.Documents
+            .Where(d => DocumentIntelligenceAnalyzer.MapDocType(d.DocumentType) == wanted)
+            .MaxBy(d => d.Confidence);
 
-        return MapW2(result);
-    }
-
-    // 0 = no HTTP response at all (connection failure).
-    private static bool IsTransient(int status) => status is 0 or 408 or 429 or >= 500;
-
-    private static string Describe(RequestFailedException ex) =>
-        ex.Status == 0
-            ? "no response from the service"
-            : string.IsNullOrEmpty(ex.ErrorCode) ? $"HTTP {ex.Status}" : $"HTTP {ex.Status}, {ex.ErrorCode}";
-
-    private static ExtractionResult MapW2(AnalyzeResult result)
-    {
-        var w2 = result.Documents.FirstOrDefault();
-        if (w2 is null)
+        if (match is null)
         {
-            // Nothing recognised as a W-2: not a system failure, so send it to a human (confidence 0).
+            // The expected form wasn't found: not a system failure, so send it to a human (confidence 0).
             return new ExtractionResult(new Dictionary<string, string>(), 0.0);
         }
 
-        var fields = new Dictionary<string, string>();
-        var confidences = new List<double> { w2.Confidence };
+        var mapper = new FieldMapper(match.Confidence);
+        if (wanted == DocumentType.W2)
+        {
+            mapper.Map("EmployeeName", Nested(match.Fields, "Employee", "Name"), Text);
+            mapper.Map("EmployerId", Nested(match.Fields, "Employer", "IdNumber"), Text);
+            mapper.Map("Wages", Field(match.Fields, "WagesTipsAndOtherCompensation"), Amount);
+            mapper.Map("Withholding", Field(match.Fields, "FederalIncomeTaxWithheld"), Amount);
+        }
+        else
+        {
+            mapper.Map("PayerName", Nested(match.Fields, "Payer", "Name"), Text);
+            mapper.Map("PayerTin", Nested(match.Fields, "Payer", "TIN"), Text);
+            mapper.Map("RecipientName", Nested(match.Fields, "Recipient", "Name"), Text);
+            if (IncomeBoxBy1099Variant.TryGetValue(Variant1099(match.DocumentType), out var incomeBox))
+            {
+                mapper.Map("Income", Box(match.Fields, incomeBox), Amount);
+            }
+            mapper.Map("Withholding", Box(match.Fields, "Box4"), Amount);
+        }
 
-        void Map(string ourName, DocumentField? field, Func<DocumentField, string?> read)
+        return mapper.ToResult();
+    }
+
+    /// <summary>"tax.us.1099INT.2022" -> "INT".</summary>
+    private static string Variant1099(string docType)
+    {
+        var rest = docType["tax.us.1099".Length..];
+        var dot = rest.IndexOf('.');
+        return dot < 0 ? rest : rest[..dot];
+    }
+
+    /// <summary>Collects mapped fields and the lowest confidence seen.</summary>
+    private sealed class FieldMapper(double documentConfidence)
+    {
+        private readonly Dictionary<string, string> _fields = new();
+        private readonly List<double> _confidences = [documentConfidence];
+
+        public void Map(string ourName, DocumentField? field, Func<DocumentField, string?> read)
         {
             var value = field is null ? null : read(field);
             if (string.IsNullOrWhiteSpace(value))
             {
                 return;
             }
-            fields[ourName] = value.Trim();
+            _fields[ourName] = value.Trim();
             if (field!.Confidence is float confidence)
             {
-                confidences.Add(confidence);
+                _confidences.Add(confidence);
             }
         }
 
-        Map("EmployeeName", Nested(w2.Fields, "Employee", "Name"), Text);
-        Map("EmployerId", Nested(w2.Fields, "Employer", "IdNumber"), Text);
-        Map("Wages", Field(w2.Fields, "WagesTipsAndOtherCompensation"), Amount);
-        Map("Withholding", Field(w2.Fields, "FederalIncomeTaxWithheld"), Amount);
-
-        return new ExtractionResult(fields, Math.Clamp(confidences.Min(), 0.0, 1.0));
+        public ExtractionResult ToResult() => new(_fields, Math.Clamp(_confidences.Min(), 0.0, 1.0));
     }
 
     private static DocumentField? Field(IReadOnlyDictionary<string, DocumentField>? fields, string name) =>
@@ -133,6 +123,10 @@ public class DocumentIntelligenceExtractor : IExtractor
 
     private static DocumentField? Nested(IReadOnlyDictionary<string, DocumentField>? fields, string parent, string child) =>
         Field(Field(fields, parent)?.ValueDictionary, child);
+
+    /// <summary>A 1099 box: top-level on some variants (NEC, MISC), under Transactions[0] on others (INT, DIV).</summary>
+    private static DocumentField? Box(IReadOnlyDictionary<string, DocumentField>? fields, string box) =>
+        Field(fields, box) ?? Field(Field(fields, "Transactions")?.ValueList?.FirstOrDefault()?.ValueDictionary, box);
 
     private static string? Text(DocumentField field) => field.ValueString ?? field.Content;
 
