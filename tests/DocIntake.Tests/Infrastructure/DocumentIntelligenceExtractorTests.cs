@@ -61,6 +61,20 @@ public class DocumentIntelligenceExtractorTests
     }
 
     [Fact]
+    public async Task ReportsEachMappedFieldsConfidence()
+    {
+        _http.Succeeds(FullW2());
+
+        var result = await Extract(CreateExtractor());
+
+        Assert.Equal(4, result.FieldConfidences.Count);
+        Assert.Equal(0.97, result.FieldConfidences["EmployeeName"], precision: 6);
+        Assert.Equal(0.96, result.FieldConfidences["EmployerId"], precision: 6);
+        Assert.Equal(0.95, result.FieldConfidences["Wages"], precision: 6);
+        Assert.Equal(0.94, result.FieldConfidences["Withholding"], precision: 6);
+    }
+
+    [Fact]
     public async Task Confidence_IsTheLowestOfDocumentAndMappedFields()
     {
         _http.Succeeds(FullW2(docConfidence: 0.99));

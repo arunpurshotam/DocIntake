@@ -70,7 +70,7 @@ public class DocumentProcessor(
         }
 
         var issues = validator.Validate(document.Type!.Value, result);
-        document.MarkExtracted(result.Confidence, issues);
+        document.MarkExtracted(result, issues);
         await store.SaveAsync(document, cancellationToken);
     }
 

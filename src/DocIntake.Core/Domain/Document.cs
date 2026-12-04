@@ -44,10 +44,19 @@ public class Document
     /// <summary>Why a human needs to look at this document; empty unless Status is NeedsReview.</summary>
     public IReadOnlyList<string> ReviewReasons => _reviewReasons;
 
+    private readonly Dictionary<string, ExtractedField> _extractedFields = new();
+
+    /// <summary>
+    /// The values extraction read, each with its confidence, so a reviewer can check them
+    /// against the document. Empty until extraction has run (and after a failure).
+    /// </summary>
+    public IReadOnlyDictionary<string, ExtractedField> ExtractedFields => _extractedFields;
+
     /// <summary>Records that a worker has picked the document up and is extracting it.</summary>
     public void MarkProcessing()
     {
         _reviewReasons.Clear();
+        _extractedFields.Clear();
         Status = DocumentStatus.Processing;
     }
 
@@ -76,7 +85,7 @@ public class Document
         else if (classification.Confidence < MinClassificationConfidence)
         {
             reason = FormattableString.Invariant(
-                $"Classified as {classification.Type} with confidence {classification.Confidence:0.00}, below the {MinClassificationConfidence:0.00} threshold.");
+                $"Classified as {classification.Type} with confidence {Shown(classification.Confidence)}, below the {MinClassificationConfidence:0.00} threshold.");
         }
 
         if (reason is not null)
@@ -87,15 +96,33 @@ public class Document
         }
     }
 
-    /// <summary>Records a successful extraction that had no validation issues.</summary>
+    /// <summary>Records a successful extraction that had no validation issues (no field details).</summary>
     public void MarkExtracted(double confidence) => MarkExtracted(confidence, []);
 
+    /// <summary>Records a successful extraction from just its overall confidence (no field details).</summary>
+    public void MarkExtracted(double confidence, IEnumerable<string> validationIssues) =>
+        ApplyExtraction(confidence, new Dictionary<string, ExtractedField>(), validationIssues);
+
     /// <summary>
-    /// Records a successful extraction. The document is Approved only when confidence
-    /// is at least <see cref="AutoApproveThreshold"/> and there are no validation issues;
-    /// otherwise it goes to NeedsReview with a reason for each problem.
+    /// Records a successful extraction, keeping each extracted value and its confidence.
+    /// The document is Approved only when confidence is at least <see cref="AutoApproveThreshold"/>
+    /// and there are no validation issues; otherwise it goes to NeedsReview with a reason for each
+    /// problem. A low-confidence reason names the fields below the threshold, weakest first.
     /// </summary>
-    public void MarkExtracted(double confidence, IEnumerable<string> validationIssues)
+    public void MarkExtracted(ExtractionResult result, IEnumerable<string> validationIssues)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+
+        var fields = result.Fields.ToDictionary(
+            field => field.Key,
+            field => new ExtractedField(
+                field.Value,
+                result.FieldConfidences.TryGetValue(field.Key, out var confidence) ? confidence : null));
+
+        ApplyExtraction(result.Confidence, fields, validationIssues);
+    }
+
+    private void ApplyExtraction(double confidence, IReadOnlyDictionary<string, ExtractedField> fields, IEnumerable<string> validationIssues)
     {
         if (double.IsNaN(confidence) || confidence < 0.0 || confidence > 1.0)
         {
@@ -105,11 +132,15 @@ public class Document
 
         Confidence = confidence;
         _reviewReasons.Clear();
+        _extractedFields.Clear();
+        foreach (var (name, field) in fields)
+        {
+            _extractedFields[name] = field;
+        }
 
         if (confidence < AutoApproveThreshold)
         {
-            _reviewReasons.Add(FormattableString.Invariant(
-                $"Extraction confidence {confidence:0.00} is below the {AutoApproveThreshold:0.00} threshold."));
+            _reviewReasons.Add(LowExtractionConfidenceReason(confidence, fields));
         }
         _reviewReasons.AddRange(validationIssues);
 
@@ -118,10 +149,44 @@ public class Document
             : DocumentStatus.NeedsReview;
     }
 
+    /// <summary>
+    /// e.g. "Extraction confidence 0.80 is below the 0.90 threshold. Low-confidence fields:
+    /// Withholding 0.80, Income 0.80, RecipientName 0.88, PayerName 0.88."
+    /// </summary>
+    private static string LowExtractionConfidenceReason(double confidence, IReadOnlyDictionary<string, ExtractedField> fields)
+    {
+        var reason = FormattableString.Invariant(
+            $"Extraction confidence {Shown(confidence)} is below the {AutoApproveThreshold:0.00} threshold.");
+
+        if (!fields.Values.Any(f => f.Confidence is not null))
+        {
+            return reason; // the extractor gave no per-field detail
+        }
+
+        var weak = fields
+            .Where(f => f.Value.Confidence < AutoApproveThreshold)
+            .OrderBy(f => f.Value.Confidence)
+            .ThenBy(f => f.Key, StringComparer.Ordinal)
+            .Select(f => $"{f.Key} {Shown(f.Value.Confidence!.Value)}")
+            .ToList();
+
+        return weak.Count > 0
+            ? $"{reason} Low-confidence fields: {string.Join(", ", weak)}."
+            : $"{reason} Every field is at or above the threshold; the document as a whole was read with low confidence.";
+    }
+
+    /// <summary>
+    /// Confidence for display, rounded DOWN to 2 decimals, so a value below a threshold never
+    /// prints as the threshold itself (0.899 shows as "0.89", not "0.90").
+    /// </summary>
+    private static string Shown(double confidence) =>
+        (Math.Floor(confidence * 100 + 1e-9) / 100).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+
     /// <summary>Records that processing failed for this document.</summary>
     public void MarkFailed()
     {
         _reviewReasons.Clear();
+        _extractedFields.Clear();
         Status = DocumentStatus.Failed;
     }
 }

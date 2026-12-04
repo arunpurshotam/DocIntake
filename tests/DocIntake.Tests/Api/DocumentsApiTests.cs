@@ -133,6 +133,24 @@ public class DocumentsApiTests
     // --- Classification ---
 
     [Fact]
+    public async Task ReviewQueue_ShowsExtractedValues_WithConfidence_AndNamesTheWeakFields()
+    {
+        using var factory = new DocIntakeApiFactory();
+        var client = factory.CreateClient();
+        await client.PostAsync("/documents", Upload("w2-blurry.txt", "synthetic"));
+
+        await factory.CreateWorker().ProcessNextAsync(CancellationToken.None);
+
+        var queued = Assert.Single((await Json(await client.GetAsync("/review-queue"))).EnumerateArray());
+        Assert.Contains("Low-confidence fields: EmployeeName 0.60", queued.GetProperty("reviewReasons")[0].GetString());
+
+        var wages = queued.GetProperty("extractedFields").GetProperty("Wages");
+        Assert.Equal("52000.00", wages.GetProperty("value").GetString());
+        Assert.Equal(0.60, wages.GetProperty("confidence").GetDouble(), precision: 6);
+        Assert.Equal(4, queued.GetProperty("extractedFields").EnumerateObject().Count());
+    }
+
+    [Fact]
     public async Task UnrecognizedDocument_GoesToReviewQueue_WithReason_AndShowsItsType()
     {
         using var factory = new DocIntakeApiFactory();
