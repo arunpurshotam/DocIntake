@@ -99,17 +99,76 @@ public class DocumentProcessorTests
     }
 
     [Fact]
-    public async Task ClassifierError_IsFailed_AndDeadLettered_WithNoExtractionAttempts()
+    public async Task PermanentClassifierError_IsNotRetried_AndIsDeadLettered_WithoutExtraction()
     {
         var extractor = new CountingExtractor(new FakeExtractor());
+        var classifier = new ScriptedClassifier(new InvalidOperationException("Classifier unavailable."));
 
-        var document = await Process("w2-good.pdf", extractor, classifier: new ThrowingClassifier());
+        var document = await Process("w2-good.pdf", extractor, classifier: classifier);
+
+        Assert.Equal(DocumentStatus.Failed, document.Status);
+        Assert.Equal(1, classifier.Calls);
+        Assert.Equal(0, extractor.Calls);
+        var deadLetter = Assert.Single(await _deadLetters.ListAsync());
+        Assert.Equal(1, deadLetter.Attempts);
+        Assert.Contains("Classifier unavailable", deadLetter.Error);
+    }
+
+    [Fact]
+    public async Task TransientClassifierError_IsRetried_ThenSucceeds()
+    {
+        var classifier = new ScriptedClassifier(
+            new TransientExtractionException("throttled"),
+            new TransientExtractionException("throttled"),
+            new ClassificationResult(DocumentType.W2, 0.97));
+
+        var document = await Process("w2-good.pdf", classifier: classifier);
+
+        Assert.Equal(3, classifier.Calls);
+        Assert.Equal(DocumentStatus.Approved, document.Status);
+        Assert.Equal(0.97, document.ClassificationConfidence);
+    }
+
+    [Fact]
+    public async Task TransientClassifierErrorEveryTime_GoesToDeadLetter_WithClassificationAttempts()
+    {
+        var extractor = new CountingExtractor(new FakeExtractor());
+        var classifier = new ScriptedClassifier(Enumerable.Repeat<object>(new TransientExtractionException("down"), 4).ToArray());
+
+        var document = await Process("w2-good.pdf", extractor, classifier: classifier);
 
         Assert.Equal(DocumentStatus.Failed, document.Status);
         Assert.Equal(0, extractor.Calls);
-        var deadLetter = Assert.Single(await _deadLetters.ListAsync());
-        Assert.Equal(0, deadLetter.Attempts);
-        Assert.Contains("Classifier unavailable", deadLetter.Error);
+        Assert.Equal(4, Assert.Single(await _deadLetters.ListAsync()).Attempts); // 1 + 3 retries
+    }
+
+    [Fact]
+    public async Task LowConfidenceClassification_NeedsReview_WithReason_AndIsNotExtracted()
+    {
+        var extractor = new CountingExtractor(new FakeExtractor());
+        var classifier = new ScriptedClassifier(new ClassificationResult(DocumentType.Form1099, 0.89));
+
+        var document = await Process("1099-good.pdf", extractor, classifier: classifier);
+
+        Assert.Equal(DocumentStatus.NeedsReview, document.Status);
+        Assert.Equal(DocumentType.Form1099, document.Type);
+        Assert.Equal(0.89, document.ClassificationConfidence);
+        Assert.Contains("Classified as Form1099 with confidence 0.89", Assert.Single(document.ReviewReasons));
+        Assert.Equal(0, extractor.Calls);
+        Assert.Empty(await _deadLetters.ListAsync());
+    }
+
+    [Fact]
+    public async Task ExtractionAttempts_AreCountedSeparatelyFromClassification()
+    {
+        var classifier = new ScriptedClassifier(
+            new TransientExtractionException("throttled"),
+            new ClassificationResult(DocumentType.W2, 0.99));
+        var extractor = new CountingExtractor(new AlwaysTransientExtractor());
+
+        await Process("w2-good.pdf", extractor, classifier: classifier);
+
+        Assert.Equal(4, Assert.Single(await _deadLetters.ListAsync()).Attempts); // extraction only, not 2 + 4
     }
 
     // --- Decisions (unchanged from Milestone 2) ---
@@ -262,10 +321,18 @@ public class DocumentProcessorTests
         Assert.Empty(await _deadLetters.ListAsync());
     }
 
-    private sealed class ThrowingClassifier : IDocumentClassifier
+    /// <summary>Plays back results in order: a ClassificationResult is returned, an Exception is thrown.</summary>
+    private sealed class ScriptedClassifier(params object[] outcomes) : IDocumentClassifier
     {
-        public Task<DocumentType> ClassifyAsync(Document doc, Stream content) =>
-            throw new InvalidOperationException("Classifier unavailable.");
+        public int Calls { get; private set; }
+
+        public Task<ClassificationResult> ClassifyAsync(Document doc, Stream content) =>
+            outcomes[Calls++] switch
+            {
+                ClassificationResult result => Task.FromResult(result),
+                Exception ex => throw ex,
+                var other => throw new InvalidOperationException($"Bad script entry {other}"),
+            };
     }
 
     /// <summary>Runs a callback, then returns a high-confidence valid result.</summary>

@@ -119,7 +119,7 @@ public class DocumentIntelligenceExtractorTests
 
         var (method, uri, apiKey) = _http.Requests[0];
         Assert.Equal(HttpMethod.Post, method);
-        Assert.Contains("documentModels/prebuilt-tax.us.w2:analyze", uri.ToString());
+        Assert.Contains("documentModels/prebuilt-tax.us:analyze", uri.ToString()); // the unified tax model
         Assert.Equal(FakeKey, apiKey);
     }
 
@@ -164,16 +164,125 @@ public class DocumentIntelligenceExtractorTests
         Assert.Contains($"HTTP {(int)status}", ex.Message);
     }
 
-    [Fact]
-    public async Task Non_W2_IsRejectedPermanently_WithoutCallingTheService()
+    // --- 1099s (same unified model; boxes are top-level on NEC/MISC, under Transactions[0] on INT/DIV) ---
+
+    private Task<ExtractionResult> Extract1099() =>
+        CreateExtractor().ExtractAsync(Classified("1099.pdf", DocumentType.Form1099), new MemoryStream([1]));
+
+    private static Document Classified(string fileName, DocumentType type)
     {
-        var form1099 = new Document("1099.pdf");
-        form1099.MarkClassified(DocumentType.Form1099);
+        var document = new Document(fileName);
+        document.MarkClassified(type);
+        return document;
+    }
 
-        var ex = await Assert.ThrowsAsync<NotSupportedException>(
-            () => CreateExtractor().ExtractAsync(form1099, new MemoryStream([1])));
+    private static JsonObject PayerAndRecipient() => new()
+    {
+        ["Payer"] = Object(new JsonObject { ["Name"] = Text("Sample Payer LLC", 0.96), ["TIN"] = Text("00-0000000", 0.95) }),
+        ["Recipient"] = Object(new JsonObject { ["Name"] = Text("Jane Sample", 0.97), ["TIN"] = Text("000-00-0000", 0.97) }),
+    };
 
-        Assert.Contains("only handles W-2s", ex.Message);
+    [Fact]
+    public async Task Form1099NEC_MapsTopLevelBoxes()
+    {
+        var fields = PayerAndRecipient();
+        fields["Box1"] = Number(12000, "12,000.00", 0.93);
+        fields["Box4"] = Number(1800, "1,800.00", 0.92);
+        _http.Succeeds([TaxDocument("tax.us.1099NEC", 0.98, fields)]);
+
+        var result = await Extract1099();
+
+        Assert.Equal(new Dictionary<string, string>
+        {
+            ["PayerName"] = "Sample Payer LLC",
+            ["PayerTin"] = "00-0000000",
+            ["RecipientName"] = "Jane Sample",
+            ["Income"] = "12000.00",
+            ["Withholding"] = "1800.00",
+        }, result.Fields);
+        Assert.Equal(0.92, result.Confidence, precision: 6);
+    }
+
+    [Fact]
+    public async Task Form1099INT_MapsBoxesFromTransactions()
+    {
+        // Shape as returned by the real service for the 1099-INT sample (docType has a year suffix).
+        var fields = PayerAndRecipient();
+        fields["Transactions"] = List(Object(new JsonObject
+        {
+            ["Box1"] = Number(350.25, "350.25", 0.91),
+            ["Box4"] = Number(35, "35.00", 0.9),
+        }));
+        _http.Succeeds([TaxDocument("tax.us.1099INT.2022", 0.95, fields)]);
+
+        var result = await Extract1099();
+
+        Assert.Equal("350.25", result.Fields["Income"]);
+        Assert.Equal("35.00", result.Fields["Withholding"]);
+        Assert.Equal(0.9, result.Confidence, precision: 6);
+    }
+
+    [Fact]
+    public async Task Form1099DIV_UsesBox1aForIncome()
+    {
+        var fields = PayerAndRecipient();
+        fields["Transactions"] = List(Object(new JsonObject { ["Box1a"] = Number(800, "800.00", 0.95) }));
+        _http.Succeeds([TaxDocument("tax.us.1099DIV.2022", 0.95, fields)]);
+
+        var result = await Extract1099();
+
+        Assert.Equal("800.00", result.Fields["Income"]);
+        Assert.False(result.Fields.ContainsKey("Withholding"));
+    }
+
+    [Fact]
+    public async Task Form1099WithoutASingleIncomeBox_LeavesIncomeOut_SoItGoesToReview()
+    {
+        var fields = PayerAndRecipient();
+        fields["Box3"] = Number(500, "500.00", 0.95); // 1099-MISC "other income": one of several income boxes
+        _http.Succeeds([TaxDocument("tax.us.1099MISC", 0.97, fields)]);
+
+        var result = await Extract1099();
+
+        Assert.False(result.Fields.ContainsKey("Income"));
+        Assert.Contains("Income", Assert.Single(new RequiredFieldsRule().Validate(DocumentType.Form1099, result)));
+    }
+
+    [Fact]
+    public async Task UsesTheMostConfidentDocumentOfTheClassifiedType()
+    {
+        JsonObject W2Named(string name) => new()
+        {
+            ["Employee"] = Object(new JsonObject { ["Name"] = Text(name, 0.99) }),
+        };
+        _http.Succeeds([
+            TaxDocument("tax.us.1098", 0.99),
+            TaxDocument("tax.us.w2", 0.80, W2Named("Copy with lower confidence")),
+            TaxDocument("tax.us.w2", 0.97, W2Named("Best copy")),
+        ]);
+
+        var result = await CreateExtractor().ExtractAsync(Classified("w2.pdf", DocumentType.W2), new MemoryStream([1]));
+
+        Assert.Equal("Best copy", result.Fields["EmployeeName"]);
+    }
+
+    [Fact]
+    public async Task ClassifiedTypeNotInResult_ReturnsEmptyResult_WithZeroConfidence()
+    {
+        _http.Succeeds([TaxDocument("tax.us.w2", 0.99)]);
+
+        var result = await Extract1099();
+
+        Assert.Empty(result.Fields);
+        Assert.Equal(0.0, result.Confidence);
+    }
+
+    [Fact]
+    public async Task UnknownType_IsRejected_WithoutCallingTheService()
+    {
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            CreateExtractor().ExtractAsync(Classified("scan.pdf", DocumentType.Unknown), new MemoryStream([1])));
+
         Assert.Empty(_http.Requests);
     }
 
@@ -204,6 +313,40 @@ public class DocumentIntelligenceExtractorTests
         Assert.Equal(0.94, document.Confidence!.Value, precision: 6);
         Assert.Empty(await deadLetters.ListAsync());
         Assert.Equal(4, _http.Requests.Count); // 429, 503, then submit + poll
+    }
+
+    [Fact]
+    public async Task ContentClassification_ThenExtraction_UsesTheSameModel_EndToEnd()
+    {
+        // The file is named "scan.pdf": only its content can say it's a 1099.
+        var fields = PayerAndRecipient();
+        fields["Box1"] = Number(12000, "12,000.00", 0.93);
+        fields["Box4"] = Number(1800, "1,800.00", 0.92);
+        _http.FailsWith(HttpStatusCode.TooManyRequests)  // classification is retried too
+             .Succeeds([TaxDocument("tax.us.1099NEC", 0.98, fields)]); // ONE analysis serves both steps
+
+        var analyzer = new DocIntake.Infrastructure.DocumentIntelligence.DocumentIntelligenceAnalyzer(
+            new DocumentIntelligenceOptions { Endpoint = Endpoint, ApiKey = FakeKey },
+            new DocumentIntelligenceClientOptions { Transport = new HttpClientTransport(new HttpClient(_http)) });
+        var content = new InMemoryDocumentContentStore();
+        var processor = new DocumentProcessor(
+            new ContentClassifier(analyzer),
+            new DocumentIntelligenceExtractor(analyzer),
+            new Validator([new RequiredFieldsRule(), new WithholdingRule()]),
+            new InMemoryDocumentStore(), content, new InMemoryDeadLetterStore(),
+            new PollyExtractionRetryPolicy(new ExtractionRetryOptions { BaseDelay = TimeSpan.Zero }));
+        var document = new Document("scan.pdf");
+        await content.SaveAsync(document.Id, [0x25, 0x50, 0x44, 0x46]);
+
+        await processor.ProcessAsync(document);
+
+        Assert.Equal(DocumentType.Form1099, document.Type);
+        Assert.Equal(0.98, document.ClassificationConfidence!.Value, precision: 6);
+        Assert.Equal(DocumentStatus.Approved, document.Status);
+        // 429, then one analysis (submit + poll): extraction reused the classification's result.
+        Assert.Equal(3, _http.Requests.Count);
+        Assert.All(_http.Requests.Where(r => r.Method == HttpMethod.Post),
+            r => Assert.Contains("prebuilt-tax.us:analyze", r.Uri.ToString()));
     }
 
     // --- Configuration ---

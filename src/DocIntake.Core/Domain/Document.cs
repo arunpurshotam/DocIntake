@@ -28,6 +28,12 @@ public class Document
     /// <summary>The form type found by classification; null until the document has been classified.</summary>
     public DocumentType? Type { get; private set; }
 
+    /// <summary>How sure classification was about <see cref="Type"/>; null until classified.</summary>
+    public double? ClassificationConfidence { get; private set; }
+
+    /// <summary>Classification below this confidence is sent to a human before any extraction.</summary>
+    public const double MinClassificationConfidence = 0.90;
+
     /// <summary>Extraction confidence from 0.0 to 1.0; null until extraction has run.</summary>
     public double? Confidence { get; private set; }
 
@@ -45,18 +51,38 @@ public class Document
         Status = DocumentStatus.Processing;
     }
 
-    /// <summary>
-    /// Records the classified form type. An <see cref="DocumentType.Unknown"/> document can't be
-    /// extracted, so it goes straight to NeedsReview with a reason; any other type keeps its status.
-    /// </summary>
-    public void MarkClassified(DocumentType type)
-    {
-        Type = type;
+    /// <summary>Records a classification that is certain (confidence 1.0).</summary>
+    public void MarkClassified(DocumentType type) => MarkClassified(new ClassificationResult(type, 1.0));
 
-        if (type == DocumentType.Unknown)
+    /// <summary>
+    /// Records the classification. The document goes straight to NeedsReview, with a reason and
+    /// without extraction, when the type is <see cref="DocumentType.Unknown"/> or the confidence is
+    /// below <see cref="MinClassificationConfidence"/>. Otherwise its status is unchanged.
+    /// </summary>
+    public void MarkClassified(ClassificationResult classification)
+    {
+        ArgumentNullException.ThrowIfNull(classification);
+
+        Type = classification.Type;
+        ClassificationConfidence = classification.Confidence;
+
+        string? reason = null;
+        if (classification.Type == DocumentType.Unknown)
+        {
+            reason = classification.Reason is null
+                ? "Document type could not be determined (expected a W-2 or 1099)."
+                : $"Document type could not be determined: {classification.Reason}";
+        }
+        else if (classification.Confidence < MinClassificationConfidence)
+        {
+            reason = FormattableString.Invariant(
+                $"Classified as {classification.Type} with confidence {classification.Confidence:0.00}, below the {MinClassificationConfidence:0.00} threshold.");
+        }
+
+        if (reason is not null)
         {
             _reviewReasons.Clear();
-            _reviewReasons.Add("Document type could not be determined (expected a W-2 or 1099).");
+            _reviewReasons.Add(reason);
             Status = DocumentStatus.NeedsReview;
         }
     }

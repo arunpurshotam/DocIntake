@@ -14,4 +14,10 @@ public class ExtractionRetryOptions
 
     /// <summary>Delay before the first retry; each later retry doubles it.</summary>
     public TimeSpan BaseDelay { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Upper limit on a server-requested wait (Retry-After). The service's hint is honored up to
+    /// this cap, so one throttled document can't stall the worker for too long.
+    /// </summary>
+    public TimeSpan MaxRetryAfter { get; set; } = TimeSpan.FromSeconds(60);
 }
