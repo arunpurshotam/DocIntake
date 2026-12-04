@@ -191,7 +191,36 @@ public class DocumentProcessorTests
         var document = await Process("w2-blurry.pdf");
 
         Assert.Equal(DocumentStatus.NeedsReview, document.Status);
-        Assert.Contains("below the 0.90 threshold", Assert.Single(document.ReviewReasons));
+        Assert.Equal(
+            "Extraction confidence 0.60 is below the 0.90 threshold. " +
+            "Low-confidence fields: EmployeeName 0.60, EmployerId 0.60, Wages 0.60, Withholding 0.60.",
+            Assert.Single(document.ReviewReasons));
+    }
+
+    [Fact]
+    public async Task ExtractedValues_AreStoredOnTheDocument_WithConfidence()
+    {
+        var document = await Process("w2-good.pdf");
+
+        Assert.Equal(DocumentStatus.Approved, document.Status);
+        Assert.Equal(new ExtractedField("52000.00", 0.95), document.ExtractedFields["Wages"]);
+        Assert.Equal(["EmployeeName", "EmployerId", "Wages", "Withholding"], document.ExtractedFields.Keys.Order());
+        Assert.Same(document, await _store.GetAsync(document.Id)); // saved with the values
+    }
+
+    [Fact]
+    public async Task ValidationIssue_KeepsTheExtractedValues_ForTheReviewer()
+    {
+        var extractor = new StubExtractor(new ExtractionResult(
+            new Dictionary<string, string> { ["EmployeeName"] = "Jane Sample", ["Wages"] = "1000.00" },
+            0.99,
+            new Dictionary<string, double> { ["EmployeeName"] = 0.99, ["Wages"] = 0.99 }));
+
+        var document = await Process("w2-good.pdf", extractor);
+
+        Assert.Equal(DocumentStatus.NeedsReview, document.Status);
+        Assert.Contains("EmployerId", Assert.Single(document.ReviewReasons));
+        Assert.Equal("1000.00", document.ExtractedFields["Wages"].Value);
     }
 
     [Fact]

@@ -95,11 +95,11 @@ public class DocumentIntelligenceExtractor(DocumentIntelligenceAnalyzer analyzer
         return dot < 0 ? rest : rest[..dot];
     }
 
-    /// <summary>Collects mapped fields and the lowest confidence seen.</summary>
+    /// <summary>Collects mapped fields, each field's confidence, and the lowest confidence seen.</summary>
     private sealed class FieldMapper(double documentConfidence)
     {
         private readonly Dictionary<string, string> _fields = new();
-        private readonly List<double> _confidences = [documentConfidence];
+        private readonly Dictionary<string, double> _fieldConfidences = new();
 
         public void Map(string ourName, DocumentField? field, Func<DocumentField, string?> read)
         {
@@ -111,11 +111,14 @@ public class DocumentIntelligenceExtractor(DocumentIntelligenceAnalyzer analyzer
             _fields[ourName] = value.Trim();
             if (field!.Confidence is float confidence)
             {
-                _confidences.Add(confidence);
+                _fieldConfidences[ourName] = Math.Clamp(confidence, 0.0, 1.0);
             }
         }
 
-        public ExtractionResult ToResult() => new(_fields, Math.Clamp(_confidences.Min(), 0.0, 1.0));
+        public ExtractionResult ToResult() => new(
+            _fields,
+            Math.Clamp(_fieldConfidences.Values.Append(documentConfidence).Min(), 0.0, 1.0),
+            _fieldConfidences);
     }
 
     private static DocumentField? Field(IReadOnlyDictionary<string, DocumentField>? fields, string name) =>

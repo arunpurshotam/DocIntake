@@ -158,6 +158,116 @@ public class DocumentTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new ClassificationResult(DocumentType.W2, confidence));
     }
 
+    // --- Extracted values and weak-field reasons (AB#4) ---
+
+    private static ExtractionResult W2Result(double documentConfidence, params (string Field, string Value, double? Confidence)[] fields) =>
+        new(fields.ToDictionary(f => f.Field, f => f.Value),
+            Math.Min(documentConfidence, fields.Where(f => f.Confidence is not null).Select(f => f.Confidence!.Value).DefaultIfEmpty(1.0).Min()),
+            fields.Where(f => f.Confidence is not null).ToDictionary(f => f.Field, f => f.Confidence!.Value));
+
+    [Fact]
+    public void MarkExtracted_KeepsEachValueWithItsConfidence()
+    {
+        var document = new Document("w2.pdf");
+
+        document.MarkExtracted(W2Result(0.99, ("EmployeeName", "Jane Sample", 0.97), ("Wages", "52000.00", 0.95)), []);
+
+        Assert.Equal(DocumentStatus.Approved, document.Status);
+        Assert.Equal(new ExtractedField("Jane Sample", 0.97), document.ExtractedFields["EmployeeName"]);
+        Assert.Equal(new ExtractedField("52000.00", 0.95), document.ExtractedFields["Wages"]);
+    }
+
+    [Fact]
+    public void LowConfidenceReason_NamesTheWeakFields_WeakestFirst()
+    {
+        var document = new Document("1099.pdf");
+
+        document.MarkExtracted(W2Result(0.908,
+            ("PayerName", "Sample Payer LLC", 0.888),
+            ("PayerTin", "00-0000000", 0.912),
+            ("RecipientName", "Jane Sample", 0.887),
+            ("Income", "350.25", 0.806),
+            ("Withholding", "35.00", 0.803)), []);
+
+        Assert.Equal(
+            "Extraction confidence 0.80 is below the 0.90 threshold. " +
+            "Low-confidence fields: Withholding 0.80, Income 0.80, RecipientName 0.88, PayerName 0.88.",
+            Assert.Single(document.ReviewReasons));
+    }
+
+    [Fact]
+    public void LowDocumentConfidence_WithEveryFieldStrong_SaysSo()
+    {
+        var document = new Document("w2.pdf");
+
+        document.MarkExtracted(W2Result(0.40, ("EmployeeName", "Jane Sample", 0.97), ("Wages", "52000.00", 0.95)), []);
+
+        Assert.Equal(
+            "Extraction confidence 0.40 is below the 0.90 threshold. " +
+            "Every field is at or above the threshold; the document as a whole was read with low confidence.",
+            Assert.Single(document.ReviewReasons));
+    }
+
+    [Fact]
+    public void WithoutPerFieldConfidence_ReasonStaysGeneral_AndValuesAreStillKept()
+    {
+        var document = new Document("w2.pdf");
+
+        document.MarkExtracted(new ExtractionResult(new Dictionary<string, string> { ["Wages"] = "52000.00" }, 0.60), []);
+
+        Assert.Equal("Extraction confidence 0.60 is below the 0.90 threshold.", Assert.Single(document.ReviewReasons));
+        Assert.Equal(new ExtractedField("52000.00", null), document.ExtractedFields["Wages"]);
+    }
+
+    [Fact]
+    public void ConfidenceJustBelowThreshold_IsShownRoundedDown_NotAsTheThreshold()
+    {
+        var document = new Document("w2.pdf");
+
+        document.MarkExtracted(W2Result(0.99, ("Wages", "52000.00", 0.899)), []);
+
+        Assert.Equal(
+            "Extraction confidence 0.89 is below the 0.90 threshold. Low-confidence fields: Wages 0.89.",
+            Assert.Single(document.ReviewReasons));
+    }
+
+    [Fact]
+    public void ReviewReason_AndValidationIssues_AreBothListed()
+    {
+        var document = new Document("w2.pdf");
+
+        document.MarkExtracted(W2Result(0.99, ("Wages", "52000.00", 0.85)), ["Required field 'EmployerId' is missing or empty."]);
+
+        Assert.Equal(2, document.ReviewReasons.Count);
+        Assert.Contains("Wages 0.85", document.ReviewReasons[0]);
+        Assert.Contains("EmployerId", document.ReviewReasons[1]);
+    }
+
+    [Fact]
+    public void Reprocessing_OrFailing_ClearsOldExtractedValues()
+    {
+        var document = new Document("w2.pdf");
+        document.MarkExtracted(W2Result(0.99, ("Wages", "52000.00", 0.95)), []);
+
+        document.MarkProcessing();
+        Assert.Empty(document.ExtractedFields);
+
+        document.MarkExtracted(W2Result(0.99, ("Wages", "52000.00", 0.95)), []);
+        document.MarkFailed();
+        Assert.Empty(document.ExtractedFields);
+    }
+
+    [Fact]
+    public void ExtractionResult_RejectsBadFieldConfidences()
+    {
+        var fields = new Dictionary<string, string> { ["Wages"] = "52000.00" };
+
+        Assert.Throws<ArgumentException>(() =>
+            new ExtractionResult(fields, 0.9, new Dictionary<string, double> { ["NotAField"] = 0.9 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new ExtractionResult(fields, 0.9, new Dictionary<string, double> { ["Wages"] = 1.5 }));
+    }
+
     [Fact]
     public void MarkFailed_SetsStatusToFailed()
     {

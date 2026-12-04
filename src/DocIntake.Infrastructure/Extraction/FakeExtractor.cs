@@ -56,7 +56,9 @@ public class FakeExtractor : IExtractor
             _ => throw new InvalidOperationException($"FakeExtractor can't extract a document of type {doc.Type}."),
         };
 
-        return Task.FromResult(new ExtractionResult(fields, confidence));
+        // Every field gets the scenario's confidence, so "blurry" files show which fields are doubtful.
+        var fieldConfidences = fields.Keys.ToDictionary(name => name, _ => confidence);
+        return Task.FromResult(new ExtractionResult(fields, confidence, fieldConfidences));
     }
 
     // Synthetic sample values only; no real personal data.
